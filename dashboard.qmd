@@ -1,0 +1,233 @@
+---
+title: "How Pipeline Choice Shapes Metagenomic Plant Disease Diagnosis"
+format:
+  dashboard:
+    theme: [sandstone, styles.scss]
+    scrolling: false
+    nav-buttons: []
+server: shiny
+---
+
+```{r}
+#| context: setup
+library(shiny)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+
+# helpers.R (plot functions) and dashboard_data.rds (precomputed by
+# prep_dashboard_data.R) must sit next to this file.
+source("helpers.R")
+d <- readRDS("dashboard_data.rds")
+
+# Kiosk mode: after this many seconds without a click, snap back to the
+# default comparison. Set to Inf to switch it off.
+idle_secs <- as.numeric(Sys.getenv("EXHIBIT_IDLE_SECS", "180"))
+
+# Methods figures are embedded in the page (a Shiny-served Quarto document does not serve loose files)
+img_sample    <- knitr::image_uri("images/sample_processing.png")
+img_pipelines <- knitr::image_uri("images/pipeline_combinations.png")
+
+```
+
+# About
+
+```{r}
+uiOutput("about")
+```
+
+# Reads
+
+## Row {.flow}
+
+```{r}
+div(class = "ctrl-wrap", ctrl_ui("reads"), more_ui("reads", short_ui(d, "reads")))
+```
+
+## Row
+
+### {width="55%"}
+
+```{r}
+plotOutput("plot_rate")
+```
+
+### {width="45%"}
+
+```{r}
+plotOutput("plot_flow")
+```
+
+# Who is there
+
+## Row {.flow}
+
+```{r}
+div(class = "ctrl-wrap", ctrl_comp_ui(), more_ui("comp", short_ui(d, "who")))
+```
+
+## Row
+
+```{r}
+plotOutput("plot_comp")
+```
+
+# Pathogen
+
+## Row {.flow}
+
+```{r}
+div(class = "ctrl-wrap", ctrl_ui("spot"), more_ui("spot", short_ui(d, "path")))
+```
+
+## Row
+
+### {width="50%"}
+
+```{r}
+plotOutput("plot_spot_pecto")
+```
+
+### {width="50%"}
+
+```{r}
+plotOutput("plot_spot_vert")
+```
+
+# Agreement
+
+## Row
+
+### {width="65%"}
+
+```{r}
+div(class = "paths-card",
+  div(class = "paths-head",
+    selectInput("follow", "Follow one sample", width = NULL,
+                choices = c("Show all samples" = "none", setNames(d$sample_order, d$sample_order)), selected = "none"),
+    more_ui("agree", short_ui(d, "agree"))),
+  plotOutput("plot_maps", height = "100%"))
+```
+
+### {width="35%"}
+
+```{r}
+plotOutput("plot_mantel")
+```
+
+# Conclusions
+
+```{r}
+uiOutput("conclusions")
+```
+
+```{r}
+#| context: server
+# ---- the pipelines chosen on each tab (2 or 3) ---------------------------------
+codes_for <- function(id) reactive({
+  v <- function(x) input[[paste0(id, "_", x)]]
+  req(v("mode"))
+  switch(v("mode"),
+    db   = paste0(if (identical(v("db_host"), "removed")) "NP" else "P", c("T", "S", "L")),
+    host = paste0(c("P", "NP"), c(targeted = "T", standard = "S", comprehensive = "L")[[v("host_db")]]),
+    any  = c(pipe_code(v("a_host"), v("a_db")), pipe_code(v("b_host"), v("b_db"))))
+})
+codes_reads <- codes_for("reads")
+codes_comp  <- codes_for("comp")
+codes_spot  <- codes_for("spot")
+dom <- reactive(if (is.null(input$comp_dom)) "both" else input$comp_dom)
+
+# ---- kiosk reset after inactivity ---------------------------------------------
+last_touch <- reactiveVal(Sys.time())
+observeEvent(reactiveValuesToList(input), last_touch(Sys.time()), ignoreInit = TRUE)
+observe({
+  invalidateLater(5000)
+  if (is.finite(idle_secs) && difftime(Sys.time(), isolate(last_touch()), units = "secs") > idle_secs) {
+    for (id in c("reads", "comp", "spot")) {
+      updateRadioButtons(session, paste0(id, "_mode"),    selected = "db")
+      updateRadioButtons(session, paste0(id, "_db_host"), selected = "removed")
+      updateRadioButtons(session, paste0(id, "_host_db"), selected = "comprehensive")
+      updateRadioButtons(session, paste0(id, "_a_host"),  selected = "kept")
+      updateRadioButtons(session, paste0(id, "_a_db"),    selected = "targeted")
+      updateRadioButtons(session, paste0(id, "_b_host"),  selected = "removed")
+      updateRadioButtons(session, paste0(id, "_b_db"),    selected = "comprehensive")
+    }
+    updateRadioButtons(session, "comp_dom", selected = "both")
+    updateRadioButtons(session, "comp_view", selected = "hostgrid")
+    updateRadioButtons(session, "comp_dom2", selected = "Bacteria")
+    updateSelectInput(session, "follow", selected = "none")
+    session$sendCustomMessage("kiosk_reset", list())   # back to the About tab, "See more numbers" panels closed
+    last_touch(Sys.time())
+  }
+})
+
+# ---- Reads --------------------------------------------------------------------
+output$plot_rate   <- renderPlot(plot_rate(d, codes_reads()), res = 96)
+output$plot_flow   <- renderPlot(plot_flow(d, codes_reads()), res = 96)
+
+# ---- Who is there -------------------------------------------------------------
+comp_grid <- reactive(!identical(input$comp_view, "pick"))
+dom2      <- reactive(if (is.null(input$comp_dom2)) "Bacteria" else input$comp_dom2)
+output$plot_comp  <- renderPlot(
+  if (comp_grid()) plot_comp(d, hostgrid_codes, dom2(), grid = TRUE,
+                             w = session$clientData$output_plot_comp_width, h = session$clientData$output_plot_comp_height)
+  else plot_comp(d, codes_comp(), dom(),
+                 w = session$clientData$output_plot_comp_width, h = session$clientData$output_plot_comp_height), res = 96)
+
+# ---- Pathogen -----------------------------------------------------------------
+output$plot_spot_pecto <- renderPlot(plot_spot(d, codes_spot(), "Pectobacterium"), res = 96)
+output$plot_spot_vert  <- renderPlot(plot_spot(d, codes_spot(), "Verticillium"), res = 96)
+
+# ---- Agreement (all six pipelines) -------------------------------------------
+output$plot_maps   <- renderPlot(plot_gpa(d, if (is.null(input$follow)) "none" else input$follow), res = 96)
+output$plot_mantel <- renderPlot(plot_mantel(d), res = 96)
+
+
+# ---- About --------------------------------------------------------------------
+output$conclusions <- renderUI(conclusions_ui(d))
+
+output$about <- renderUI({
+  n_t <- table(distinct(d$meta, sample, Treatment)$Treatment)
+  div(class = "poster",
+    tags$script(HTML("
+      Shiny.addCustomMessageHandler('kiosk_reset', function(m) {
+        document.querySelectorAll('.more-panel.show').forEach(function(e) { bootstrap.Collapse.getOrCreateInstance(e).hide(); });
+        var tabs = document.querySelectorAll('[role=\"tab\"]');
+        for (var i = 0; i < tabs.length; i++) if (tabs[i].textContent.trim().toLowerCase() === 'about') { tabs[i].click(); break; }
+        document.querySelectorAll('.poster').forEach(function(p) { p.scrollTop = 0; });
+      });
+      (function() {   // any touch, click, key press or scroll restarts the idle timer (throttled to once a second)
+        var last = 0;
+        function touch() { var n = Date.now(); if (n - last > 1000) { last = n; if (window.Shiny && Shiny.setInputValue) Shiny.setInputValue('tab_touch', n); } }
+        ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart'].forEach(function(ev) { document.addEventListener(ev, touch, true); });
+        document.addEventListener('scroll', touch, true);
+      })();")),
+    div(class = "poster-head",
+      h1("How Pipeline Choice Shapes Metagenomic Plant Disease Diagnosis: An Interactive Dashboard"),
+      div(class = "authors", HTML("Melanie Medina L&oacute;pez<sup>1,2</sup> &nbsp;&middot;&nbsp; Veronica Roman-Reyna<sup>1,2</sup>")),
+      div(class = "affil", HTML("<sup>1</sup> The Pennsylvania State University, University Park, PA<br><sup>2</sup> The One Health Microbiome Center, University Park, PA"))),
+    tags$section(
+      h3("Introduction"),
+      p("Metagenomic diagnostics could offer a comprehensive approach to plant health, yet results remain highly sensitive to bioinformatic analysis decisions such as host inclusion and database choice."),
+      p("Based on the parameters selected, different pathogens and microbial communities can be detected from the same sample, affecting reproducibility and reliability."),
+      p(class = "objective", "Our research objective was to understand how these pipeline decisions impact final results to inform best practice recommendations for metagenomic plant disease diagnosis.")),
+    tags$section(
+      h3("Methods"),
+      div(class = "fig-pair",
+        div(class = "fig", tags$img(src = img_sample, alt = "Sample processing: inoculum preparation, inoculation, sample collection, DNA extraction, sequencing"),
+            p(strong("Sample processing."), HTML(" Potato plants were inoculated with <em>Pectobacterium</em> sp. (OD 0.800) or <em>Verticillium dahliae</em> (2.8 &times; 10<sup>8</sup> spores/ml), or mock inoculated (control). Each plant received 10 &micro;l of inoculum, and the inoculation site was covered. Tissue (1 cm<sup>3</sup>) was collected 24&ndash;72 h later, DNA was extracted with CTAB-chloroform, and samples were sequenced by shotgun sequencing."))),
+        div(class = "fig", tags$img(src = img_pipelines, alt = "Pipeline combinations: with or without host reads, then Kraken2 with a targeted, standard or comprehensive database"),
+            p(strong("Pipeline combinations."), paste0(" The ", sum(n_t), " metagenomes (", n_t[["Mock inoculated"]], " mock inoculated, ",
+              n_t[["Pectobacterium"]], " Pectobacterium, ", n_t[["Verticillium"]], " Verticillium) were each analysed six ways: with or without potato (host) reads, then classified with Kraken2 using a targeted, standard or comprehensive database."))))),
+    tags$section(
+      h3("Explore the results"),
+      p("The dashboard has four results tabs along the top, followed by a Conclusions tab. The results tabs run from the broadest question to the most specific one, so they are best read in order."),
+      tags$ol(class = "nav-guide",
+        tags$li(strong("Reads"), " shows how many sequencing reads each pipeline could taxonomically identify."),
+        tags$li(strong("Who is there"), " shows the ten most abundant bacterial or fungal genera in every sample, and whether host removal or database selection changes the proportion and identity of the classified reads."),
+        tags$li(strong("Pathogen"), HTML(" shows whether each pipeline can find <em>Pectobacterium</em> and <em>Verticillium</em> in the samples that were infected with them.")),
+        tags$li(strong("Agreement"), " shows how different pipelines change the relative similarity between the same 13 samples."),
+        tags$li(strong("Conclusions"), " brings the main findings of the four tabs together.")),
+      p(class = "tiny", paste0("The dashboard returns to its starting view after ", if (is.finite(idle_secs)) paste(round(idle_secs / 60, 1), "minutes") else "a period", " without a touch. Data bundle built ", d$built))))
+})
+```
